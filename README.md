@@ -1,5 +1,7 @@
 # Yahoo Mail MCP Server
 
+> **This personal fork:** For remote ChatGPT connections, follow [CHATGPT_SETUP.md](CHATGPT_SETUP.md). This fork replaces the upstream SSE and Claude OAuth remote setup with a protected Streamable HTTP `/mcp` endpoint. The original remote setup instructions below are retained only for historical reference. Local stdio remains supported.
+
 A Model Context Protocol (MCP) server that provides full email management for Yahoo Mail via IMAP. This server supports both local stdio transport (for Claude Desktop) and HTTP/SSE transport (for remote access via Claude.ai).
 
 ## Features

@@ -7,19 +7,20 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createAuth } from './remote-auth.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import Imap from 'imap';
 import { simpleParser } from 'mailparser';
 import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
 
 // Load environment variables from .env file (for local development)
-dotenv.config();
+dotenv.config({quiet: true});
 
 class YahooMailMCPServer {
-    constructor() {
+    constructor({registerSignals = true, remote = false} = {}) {
+        this.remote = remote;
         this.server = new Server(
             {
                 name: 'yahoo-mail-mcp',
@@ -32,19 +33,8 @@ class YahooMailMCPServer {
             }
         );
 
-        // Store active SSE transports (for routing messages)
-        this.transports = new Map();
-
-        // Store valid OAuth access tokens (in-memory)
-        // In production, use Redis or a database with TTL
-        this.validTokens = new Set();
-
-        // Store authorization codes for OAuth authorization code flow
-        // In production, use Redis with short TTL (60 seconds)
-        this.authCodes = new Map();
-
         this.setupToolHandlers();
-        this.setupErrorHandling();
+        if (registerSignals) this.setupErrorHandling();
     }
 
     /**
@@ -304,7 +294,16 @@ class YahooMailMCPServer {
                             properties: {}
                         }
                     }
-                ]
+                ].map(tool => {
+                    const readOnly = ['list_emails','read_email','search_emails','list_folders'].includes(tool.name);
+                    const securitySchemes = [{type:'oauth2',scopes:['mcp']}];
+                    return {
+                        ...tool,
+                        annotations:{readOnlyHint:readOnly, destructiveHint:!readOnly,
+                            idempotentHint:readOnly,openWorldHint:true},
+                        ...(this.remote ? {securitySchemes, _meta:{securitySchemes}} : {})
+                    };
+                })
             };
         });
 
@@ -1237,8 +1236,8 @@ class YahooMailMCPServer {
         // Check if we should use SSE (HTTP) or stdio transport
         const transportMode = process.env.TRANSPORT_MODE || 'stdio';
 
-        if (transportMode === 'sse') {
-            await this.runSSE();
+        if (transportMode === 'http' || transportMode === 'sse') {
+            await this.runHTTP();
         } else {
             await this.runStdio();
         }
@@ -1250,451 +1249,49 @@ class YahooMailMCPServer {
         console.error('Yahoo Mail MCP server running on stdio');
     }
 
-    async runSSE() {
+    async runHTTP() {
+        // Fail closed on every remote start if any OAuth secret is absent.
+        const auth = createAuth();
         const app = express();
         const port = process.env.PORT || 3000;
+        app.disable('x-powered-by');
+        app.use(express.json({limit:'128kb'}));
+        app.use(express.urlencoded({extended:false,limit:'16kb'}));
+        auth.register(app);
+        app.get('/health', (req,res) => res.json({status:'ok'}));
+        app.get('/', (req,res) => res.json({name:'Personal Yahoo Mail MCP', endpoint:'/mcp'}));
 
-        // Log startup configuration
-        console.error('[Server] Starting in SSE mode');
-        console.error('[Server] Port:', port);
-        console.error('[Server] Node version:', process.version);
-        console.error('[Server] Environment:', process.env.NODE_ENV || 'development');
-        console.error('[Server] Email configured:', !!process.env.YAHOO_EMAIL);
-        console.error('[Server] Password configured:', !!process.env.YAHOO_APP_PASSWORD);
-
-        // Enable CORS for Claude.ai and remote MCP connections
-        app.use(cors({
-            origin: true,  // Allow all origins (Render's proxy may modify origin headers)
-            credentials: true,
-            methods: ['GET', 'POST', 'OPTIONS'],
-            allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With'],
-            exposedHeaders: ['Content-Type'],
-            maxAge: 86400  // Cache preflight for 24 hours
-        }));
-
-        // Parse request bodies for different content types
-        // Skip /mcp/message which needs raw body for SSE
-        app.use((req, res, next) => {
-            if (req.path === '/mcp/message') {
-                return next();
-            }
-
-            // OAuth token endpoint needs both JSON and URL-encoded support
-            if (req.path === '/oauth/token') {
-                // Parse both JSON and URL-encoded bodies
-                express.json()(req, res, (err) => {
-                    if (err) return next(err);
-                    express.urlencoded({ extended: true })(req, res, next);
-                });
-            } else {
-                // All other endpoints just need JSON
-                express.json()(req, res, next);
-            }
-        });
-
-        // Request logging middleware
-        app.use((req, res, next) => {
-            console.error(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
-            next();
-        });
-
-        // Authentication middleware for MCP endpoints
-        const authenticateMCP = (req, res, next) => {
-            // Skip auth for health check, OAuth endpoints, and discovery endpoints
-            if (req.path === '/health' ||
-                req.path === '/' ||
-                req.path.startsWith('/.well-known/') ||
-                req.path === '/register' ||
-                req.path.startsWith('/oauth/')) {
-                return next();
-            }
-
-            // Check if OAuth is configured
-            const oauthConfigured = process.env.OAUTH_CLIENT_ID && process.env.OAUTH_CLIENT_SECRET;
-
-            if (!oauthConfigured) {
-                console.error('[Auth] WARNING: OAuth not configured - server is UNSECURED!');
-                console.error('[Auth] Set OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET to secure your server');
-                return next();
-            }
-
-            // Validate OAuth Bearer token
-            const authHeader = req.headers.authorization;
-            if (!authHeader || !authHeader.startsWith('Bearer ')) {
-                console.error('[Auth] Missing or invalid Authorization header');
-                return res.status(401).json({
-                    error: 'unauthorized',
-                    error_description: 'Bearer token required'
-                });
-            }
-
-            const token = authHeader.substring(7); // Remove 'Bearer ' prefix
-
-            // Validate token (check if it's in our valid tokens set)
-            if (!this.validTokens || !this.validTokens.has(token)) {
-                console.error('[Auth] Invalid or expired access token');
-                return res.status(401).json({
-                    error: 'invalid_token',
-                    error_description: 'The access token is invalid or has expired'
-                });
-            }
-
-            console.error('[Auth] OAuth authentication successful');
-            next();
-        };
-
-        // Apply authentication to all MCP endpoints
-        app.use(authenticateMCP);
-
-        // Helper function to generate OAuth metadata
-        const getOAuthMetadata = (req) => {
-            const baseUrl = `https://${req.get('host')}`;
-            return {
-                issuer: baseUrl,
-                authorization_endpoint: `${baseUrl}/oauth/authorize`,
-                token_endpoint: `${baseUrl}/oauth/token`,
-                grant_types_supported: ['authorization_code', 'client_credentials'],
-                response_types_supported: ['code'],
-                token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
-                code_challenge_methods_supported: ['S256'],
-                scopes_supported: ['mcp']
-            };
-        };
-
-        // Helper function to generate protected resource metadata
-        const getProtectedResourceMetadata = (req, resourcePath = '') => {
-            const baseUrl = `https://${req.get('host')}`;
-            return {
-                resource: resourcePath ? `${baseUrl}${resourcePath}` : baseUrl,
-                authorization_servers: [baseUrl],
-                scopes_supported: ['mcp']
-            };
-        };
-
-        // OpenID Configuration (superset of OAuth authorization server metadata)
-        app.get('/.well-known/openid-configuration', (req, res) => {
-            console.error('[OAuth] OpenID configuration requested');
-            res.json(getOAuthMetadata(req));
-        });
-
-        // OAuth 2.0 Authorization Server Metadata (RFC 8414)
-        app.get('/.well-known/oauth-authorization-server', (req, res) => {
-            console.error('[OAuth] Authorization server metadata requested');
-            res.json(getOAuthMetadata(req));
-        });
-
-        app.get('/.well-known/oauth-authorization-server/mcp/sse', (req, res) => {
-            console.error('[OAuth] Authorization server metadata for /mcp/sse requested');
-            res.json(getOAuthMetadata(req));
-        });
-
-        // OAuth Protected Resource Metadata
-        app.get('/.well-known/oauth-protected-resource', (req, res) => {
-            console.error('[OAuth] Protected resource metadata requested');
-            res.json(getProtectedResourceMetadata(req));
-        });
-
-        app.get('/.well-known/oauth-protected-resource/mcp/sse', (req, res) => {
-            console.error('[OAuth] Protected resource metadata for /mcp/sse requested');
-            res.json(getProtectedResourceMetadata(req, '/mcp/sse'));
-        });
-
-        // OAuth Authorization Endpoint (Authorization Code Flow)
-        app.get('/oauth/authorize', (req, res) => {
-            console.error('[OAuth] Authorization request received');
-            console.error('[OAuth] Query params:', JSON.stringify(req.query).substring(0, 200));
-
-            const clientId = process.env.OAUTH_CLIENT_ID;
-            const {
-                response_type,
-                client_id,
-                redirect_uri,
-                state,
-                code_challenge,
-                code_challenge_method,
-                scope
-            } = req.query;
-
-            // Validate client_id
-            if (client_id !== clientId) {
-                console.error('[OAuth] Invalid client_id in authorize request');
-                return res.status(400).send('Invalid client_id');
-            }
-
-            // Validate response_type
-            if (response_type !== 'code') {
-                console.error('[OAuth] Unsupported response_type:', response_type);
-                return res.status(400).send('Unsupported response_type');
-            }
-
-            // Validate redirect_uri (must be Claude's callback)
-            if (!redirect_uri || (!redirect_uri.includes('claude.ai') && !redirect_uri.includes('claude.com') && !redirect_uri.includes('localhost'))) {
-                console.error('[OAuth] Invalid redirect_uri:', redirect_uri);
-                return res.status(400).send('Invalid redirect_uri');
-            }
-
-            // Generate authorization code
-            const authCode = Buffer.from(`${client_id}:${Date.now()}:${Math.random()}`).toString('base64');
-
-            // Store auth code with PKCE challenge (in-memory - use Redis/DB in production)
-            if (!this.authCodes) this.authCodes = new Map();
-            this.authCodes.set(authCode, {
-                client_id,
-                redirect_uri,
-                code_challenge,
-                code_challenge_method,
-                scope,
-                created_at: Date.now()
+        // Each request has its own SDK server and transport; no cross-session fallback.
+        app.post('/mcp', auth.authenticate, async (req,res) => {
+            const origin = req.get('origin');
+            if (origin && origin !== 'https://chatgpt.com') return res.sendStatus(403);
+            const requestServer = new YahooMailMCPServer({registerSignals:false,remote:true});
+            const transport = new StreamableHTTPServerTransport({
+                sessionIdGenerator:undefined,
+                enableJsonResponse:true
             });
-
-            console.error('[OAuth] Authorization code generated, redirecting to:', redirect_uri);
-
-            // Redirect back to Claude with authorization code
-            const redirectUrl = new URL(redirect_uri);
-            redirectUrl.searchParams.append('code', authCode);
-            if (state) redirectUrl.searchParams.append('state', state);
-
-            res.redirect(redirectUrl.toString());
-        });
-
-        // OAuth Token Endpoint (supports both Authorization Code and Client Credentials flows)
-        app.post('/oauth/token', async (req, res) => {
-            console.error('[OAuth] Token request - grant type:', req.body?.grant_type || 'unknown');
-
-            const clientId = process.env.OAUTH_CLIENT_ID;
-            const clientSecret = process.env.OAUTH_CLIENT_SECRET;
-
-            if (!clientId || !clientSecret) {
-                console.error('[OAuth] Server misconfigured - OAuth credentials not set');
-                return res.status(500).json({
-                    error: 'server_error',
-                    error_description: 'OAuth not configured on server'
-                });
-            }
-
-            // Extract credentials from Authorization header (Basic Auth) or request body
-            let reqClientId, reqClientSecret;
-            const authHeader = req.headers.authorization;
-
-            if (authHeader && authHeader.startsWith('Basic ')) {
-                const credentials = Buffer.from(authHeader.substring(6), 'base64').toString();
-                [reqClientId, reqClientSecret] = credentials.split(':');
-            } else {
-                reqClientId = req.body?.client_id;
-                reqClientSecret = req.body?.client_secret;
-            }
-
-            // Validate credentials
-            if (reqClientId !== clientId || reqClientSecret !== clientSecret) {
-                console.error('[OAuth] Authentication failed - invalid client credentials');
-                return res.status(401).json({
-                    error: 'invalid_client',
-                    error_description: 'Invalid client credentials'
-                });
-            }
-
-            const grantType = req.body?.grant_type;
-
-            // Handle Authorization Code Grant (with PKCE)
-            if (grantType === 'authorization_code') {
-                const { code, redirect_uri, code_verifier } = req.body;
-
-                console.error('[OAuth] Authorization code grant - validating code');
-
-                // Validate authorization code
-                if (!this.authCodes || !this.authCodes.has(code)) {
-                    console.error('[OAuth] Invalid or expired authorization code');
-                    return res.status(400).json({
-                        error: 'invalid_grant',
-                        error_description: 'Invalid or expired authorization code'
-                    });
-                }
-
-                const authData = this.authCodes.get(code);
-
-                // Validate PKCE code verifier
-                if (authData.code_challenge) {
-                    const crypto = await import('crypto');
-                    const hash = crypto.createHash('sha256').update(code_verifier).digest('base64url');
-                    if (hash !== authData.code_challenge) {
-                        console.error('[OAuth] PKCE validation failed');
-                        return res.status(400).json({
-                            error: 'invalid_grant',
-                            error_description: 'PKCE validation failed'
-                        });
-                    }
-                }
-
-                // Delete used auth code (one-time use)
-                this.authCodes.delete(code);
-
-                // Generate access token
-                const accessToken = Buffer.from(`${reqClientId}:${Date.now()}:${Math.random()}`).toString('base64');
-                this.validTokens.add(accessToken);
-
-                console.error('[OAuth] Access token generated from authorization code');
-
-                return res.json({
-                    access_token: accessToken,
-                    token_type: 'Bearer',
-                    expires_in: 3600,
-                    scope: authData.scope || 'mcp'
-                });
-            }
-
-            // Handle Client Credentials Grant
-            if (grantType === 'client_credentials') {
-                // Generate access token
-                const accessToken = Buffer.from(`${clientId}:${Date.now()}:${Math.random()}`).toString('base64');
-                this.validTokens.add(accessToken);
-
-                console.error('[OAuth] Access token generated via client credentials');
-
-                return res.json({
-                    access_token: accessToken,
-                    token_type: 'Bearer',
-                    expires_in: 3600,
-                    scope: 'mcp'
-                });
-            }
-
-            // Unsupported grant type
-            console.error('[OAuth] Unsupported grant type:', grantType);
-            res.status(400).json({
-                error: 'unsupported_grant_type',
-                error_description: 'Supported grant types: authorization_code, client_credentials'
-            });
-        });
-
-        // Dynamic client registration endpoint (not supported)
-        app.post('/register', (req, res) => {
-            console.error('[OAuth] Client registration attempted - not supported');
-            res.status(404).json({
-                error: 'unsupported_operation',
-                error_description: 'Dynamic client registration is not supported. Use static OAuth credentials.'
-            });
-        });
-
-        // Health check endpoint (enhanced with environment info)
-        app.get('/health', (req, res) => {
-            res.json({
-                status: 'ok',
-                service: 'yahoo-mail-mcp',
-                version: '3.0.0',
-                timestamp: new Date().toISOString(),
-                environment: {
-                    nodeVersion: process.version,
-                    platform: process.platform,
-                    emailConfigured: !!process.env.YAHOO_EMAIL,
-                    passwordConfigured: !!process.env.YAHOO_APP_PASSWORD,
-                    transportMode: process.env.TRANSPORT_MODE || 'stdio'
-                }
-            });
-        });
-
-        // SSE endpoint for MCP
-        app.get('/mcp/sse', async (req, res) => {
+            res.on('close', () => { requestServer.server.close().catch(() => {}); });
             try {
-                console.error('[SSE] New connection established from:', req.ip);
-                console.error('[SSE] Origin:', req.headers.origin);
-                console.error('[SSE] User-Agent:', req.headers['user-agent']);
-
-                const transport = new SSEServerTransport('/mcp/message', res);
-
-                // Get session ID from transport
-                const sessionId = transport.sessionId;
-                console.error('[SSE] Session ID:', sessionId);
-
-                // Store the transport for message routing
-                this.transports.set(sessionId, transport);
-
-                // Clean up on disconnect
-                transport.onclose = () => {
-                    console.error('[SSE] Connection closed, cleaning up session:', sessionId);
-                    this.transports.delete(sessionId);
-                };
-
-                await this.server.connect(transport);
-                console.error('[SSE] MCP server connected to transport');
-            } catch (error) {
-                console.error('[SSE] Error connecting transport:', error);
-                if (!res.headersSent) {
-                    res.status(500).json({ error: error.message });
-                }
+                await requestServer.server.connect(transport);
+                await transport.handleRequest(req,res,req.body);
+            } catch {
+                if (!res.headersSent) res.status(500).json({
+                    jsonrpc:'2.0',error:{code:-32603,message:'Internal server error'},id:null
+                });
             }
         });
-
-        // Message endpoint for SSE
-        app.post('/mcp/message', async (req, res) => {
-            console.error('[SSE] Received message on /mcp/message');
-            console.error('[SSE] Active transports:', this.transports.size);
-
-            // Extract session ID from query or headers (body not parsed yet)
-            const sessionId = req.query?.sessionId || req.headers['x-session-id'];
-            console.error('[SSE] Session ID from request:', sessionId);
-
-            if (sessionId && this.transports.has(sessionId)) {
-                const transport = this.transports.get(sessionId);
-                console.error('[SSE] Routing message to transport:', sessionId);
-                // Let the transport handle the message
-                transport.handlePostMessage(req, res);
-            } else {
-                // If no session ID or transport not found, try the first available transport
-                // (for backwards compatibility with single-connection scenario)
-                const firstTransport = Array.from(this.transports.values())[0];
-                if (firstTransport) {
-                    console.error('[SSE] No session ID, using first available transport');
-                    firstTransport.handlePostMessage(req, res);
-                } else {
-                    console.error('[SSE] No active transport found');
-                    res.status(404).json({ error: 'No active SSE connection found' });
-                }
-            }
+        app.get('/mcp', auth.authenticate, (req,res) => res.sendStatus(405));
+        app.delete('/mcp', auth.authenticate, (req,res) => res.sendStatus(405));
+        app.use((err,req,res,next) => {
+            if (!res.headersSent) res.status(err.status === 413 ? 413 : 400).json({error:'Invalid request'});
         });
-
-        // Error handling middleware
-        app.use((err, req, res, next) => {
-            console.error('[Express] Error:', err);
-            res.status(500).json({
-                error: 'Internal server error',
-                message: err.message
-            });
-        });
-
-        // Root endpoint
-        app.get('/', (req, res) => {
-            res.json({
-                name: 'Yahoo Mail MCP Server',
-                version: '3.0.0',
-                description: 'MCP server for Yahoo Mail access via IMAP',
-                endpoints: {
-                    health: '/health',
-                    sse: '/mcp/sse',
-                    message: '/mcp/message'
-                },
-                tools: [
-                    'list_emails',
-                    'read_email',
-                    'search_emails',
-                    'delete_emails',
-                    'archive_emails',
-                    'mark_as_read',
-                    'mark_as_unread',
-                    'flag_emails',
-                    'unflag_emails',
-                    'move_emails'
-                ]
-            });
-        });
-
-        app.listen(port, () => {
-            console.error(`Yahoo Mail MCP server running on port ${port}`);
-            console.error(`SSE endpoint: http://localhost:${port}/mcp/sse`);
-            console.error(`Health check: http://localhost:${port}/health`);
-        });
+        app.listen(port,'0.0.0.0', () => console.error('Personal Yahoo Mail MCP listening'));
     }
 }
 
 // Start the server
 const server = new YahooMailMCPServer();
-server.run().catch(console.error);
+server.run().catch(() => {
+    console.error('Server startup failed. Check required runtime configuration.');
+    process.exit(1);
+});
