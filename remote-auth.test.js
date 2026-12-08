@@ -70,3 +70,26 @@ test('OAuth requires owner, exact redirect, PKCE, client secret, and a one-time 
     client_id:env.OAUTH_CLIENT_ID,client_secret:env.OAUTH_CLIENT_SECRET}});
   assert.equal(refresh.statusCode,200);
 });
+
+test('expired authorization codes and access tokens are rejected', () => {
+  const savedNow=Date.now;
+  let clock=savedNow();
+  Date.now=()=>clock;
+  try {
+    const {auth,routes}=makeRoutes();
+    const get=routes.get('get /oauth/authorize'), post=routes.get('post /oauth/authorize'), token=routes.get('post /oauth/token');
+    const newCode=()=>{
+      const request=execute(get,{query}).body.match(/name="request" value="([^"]+)"/)[1];
+      return new URL(execute(post,{body:{request,access:env.OWNER_ACCESS_CODE}}).url).searchParams.get('code');
+    };
+    const grant=code=>execute(token,{body:{grant_type:'authorization_code',code,redirect_uri:url,code_verifier:codeVerifier,
+      client_id:env.OAUTH_CLIENT_ID,client_secret:env.OAUTH_CLIENT_SECRET}});
+    const code=newCode();
+    clock+=121000;
+    assert.equal(grant(code).statusCode,400);
+    const issued=grant(newCode());
+    assert.equal(issued.statusCode,200);
+    clock+=3601000;
+    assert.equal(execute(auth.authenticate,{headers:{authorization:'Bearer '+issued.body.access_token}}).statusCode,401);
+  } finally { Date.now=savedNow; }
+});
